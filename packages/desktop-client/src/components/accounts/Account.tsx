@@ -107,6 +107,7 @@ function isTransactionFilterEntity(
 
 type AllTransactionsProps = {
   account?: AccountEntity | undefined;
+  balanceDate?: string | null;
   transactions: TransactionEntity[];
   balances: Record<TransactionEntity['id'], IntegerAmount> | null;
   balancesTotal: IntegerAmount | null;
@@ -120,6 +121,7 @@ type AllTransactionsProps = {
 
 function AllTransactions({
   account,
+  balanceDate,
   transactions,
   balances,
   balancesTotal,
@@ -130,7 +132,10 @@ function AllTransactions({
   const accountId = account?.id;
   const { dispatch: splitsExpandedDispatch } = useSplitsExpanded();
   const { previewTransactions, isLoading: isPreviewTransactionsLoading } =
-    useAccountPreviewTransactions({ accountId });
+    useAccountPreviewTransactions({
+      accountId,
+      endDate: balanceDate ?? undefined,
+    });
 
   useEffect(() => {
     if (!isPreviewTransactionsLoading) {
@@ -297,6 +302,7 @@ type AccountInternalState = {
   } | null;
   filteredAmount: null | number;
   focusedTransactionId: TransactionEntity['id'] | null;
+  balanceDate: string | null;
 };
 
 export type TableRef = RefObject<{
@@ -345,6 +351,7 @@ class AccountInternal extends PureComponent<
       sort: null,
       filteredAmount: null,
       focusedTransactionId: null,
+      balanceDate: null,
     };
   }
 
@@ -499,6 +506,12 @@ class AccountInternal extends PureComponent<
       query = query.filter({ reconciled: { $eq: false } });
     }
 
+    // Hide transactions after the date picked on the balance graph. This is
+    // not a user filter, so running balances and schedule previews still work.
+    if (this.state.balanceDate) {
+      query = query.filter({ date: { $lte: this.state.balanceDate } });
+    }
+
     const paged = pagedQuery<TransactionEntity>(query.select('*'), {
       onData: async (groupedData, prevData) => {
         const data = ungroupTransactions([...groupedData]);
@@ -592,6 +605,7 @@ class AccountInternal extends PureComponent<
           showCleared: nextProps.showCleared,
           showReconciled: nextProps.showReconciled,
           reconcileAmount: null,
+          balanceDate: null,
         },
         () => {
           this.fetchTransactions();
@@ -879,6 +893,12 @@ class AccountInternal extends PureComponent<
 
   onToggleExtraBalances = () => {
     this.props.setShowExtraBalances(!this.props.showExtraBalances);
+  };
+
+  onSelectBalanceDate = (balanceDate: string | null) => {
+    this.setState({ balanceDate }, () =>
+      this.fetchTransactions(this.state.filterConditions),
+    );
   };
 
   onMenuSelect = async (
@@ -1911,6 +1931,7 @@ class AccountInternal extends PureComponent<
     return (
       <AllTransactions
         account={account}
+        balanceDate={this.state.balanceDate}
         transactions={transactions}
         balances={balances}
         balancesTotal={balancesTotal}
@@ -1952,6 +1973,8 @@ class AccountInternal extends PureComponent<
                 showEmptyMessage={showEmptyMessage ?? false}
                 balanceQuery={balanceQuery}
                 filteredAmount={filteredAmount}
+                balanceDate={this.state.balanceDate}
+                onSelectBalanceDate={this.onSelectBalanceDate}
                 isFiltered={transactionsFiltered ?? false}
                 isSorted={this.state.sort !== null}
                 reconcileAmount={reconcileAmount}
