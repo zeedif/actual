@@ -1,0 +1,166 @@
+name: Sync and Publish
+
+# Puts the commits of FEATURE_BRANCH on top of the latest release of actualbudget/actual
+# and publishes the result as ghcr.io/<owner>/actual-server. See README.md.
+on:
+  schedule:
+    - cron: "15 7 * * *"
+  push:
+    branches:
+      - self-host
+    paths:
+      - .github/workflows/sync.yml
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if this release was already published
+        type: boolean
+        default: false
+
+concurrency: sync
+
+permissions: {}
+
+env:
+  FEATURE_BRANCH: self-host-account-forecast
+  IMAGE: ghcr.io/${{ github.repository_owner }}/actual-server
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      feature: ${{ steps.check.outputs.feature }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Compare the latest release with the last published one
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          TAG=$(gh api repos/actualbudget/actual/releases/latest -q .tag_name)
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          FEATURE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$FEATURE_BRANCH" -q .sha)
+          BUILD=true
+          if [ "$FORCE" != true ] && [ "$(cat published.txt 2>/dev/null)" = "$TAG $FEATURE" ]; then
+            BUILD=false
+          fi
+          echo "$TAG + $FEATURE, build: $BUILD"
+          { echo "tag=$TAG"; echo "feature=$FEATURE"; echo "build=$BUILD"; } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ needs.check.outputs.feature }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Put the feature on top of the release
+        run: |
+          set -euo pipefail
+          git config user.name "GitHub Actions"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --force https://github.com/actualbudget/actual.git 'refs/tags/v*:refs/tags/v*'
+          BASE=$(git describe --tags --abbrev=0 --match 'v*')
+          echo "Commits of this fork on top of $BASE:"
+          git log --oneline "$BASE..HEAD"
+          if ! git rebase --onto "$TAG" "$BASE"; then
+            git diff --name-only --diff-filter=U
+            echo "::error::$FEATURE_BRANCH does not apply on $TAG, rebase it by hand. The image of the previous release stays published."
+            exit 1
+          fi
+
+      - name: Set up environment
+        uses: ./.github/actions/setup
+        with:
+          cache: "false"
+
+      - name: Typecheck
+        run: yarn workspace @actual-app/web run -T tsgo -b
+
+      - name: Test
+        run: |
+          (cd packages/desktop-client && yarn vitest --run src/components/accounts src/hooks)
+          (cd packages/loot-core && ENV=node yarn vitest --run src/shared/schedules.test.ts src/server/forecast)
+
+      - name: Build
+        run: yarn build:server
+
+      - uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+      - name: Build image
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          file: packages/sync-server/docker/ubuntu.Dockerfile
+          load: true
+          tags: actual-server-testing
+
+      - name: Test that the image boots
+        timeout-minutes: 2
+        run: |
+          docker run --detach --network=host --name actual-server actual-server-testing
+          until curl -fsS http://localhost:5006/health; do sleep 1; done
+
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+
+      - name: Version
+        id: version
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Push image
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          file: packages/sync-server/docker/ubuntu.Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+  record:
+    # Besides recording what is published, a commit per release keeps GitHub from
+    # disabling the schedule after 60 days without activity.
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Record the published release
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          FEATURE: ${{ needs.check.outputs.feature }}
+        run: |
+          echo "$TAG $FEATURE" > published.txt
+          git add published.txt
+          git diff --cached --quiet && exit 0
+          git config user.name "GitHub Actions"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Publish $TAG"
+          git push
